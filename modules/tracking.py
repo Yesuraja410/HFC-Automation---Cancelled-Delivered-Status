@@ -46,8 +46,28 @@ SETUP:
     [scraping_proxy]
     provider = "scrapingbee"   # or "browserless"
     api_key = "your-api-key-here"
+    # Optional, ScrapingBee only — routes the request through a Malaysian
+    # IP so ninjavan.co renders local time (MYT) instead of the proxy's
+    # default locale, and tends to be treated as legitimate traffic rather
+    # than flagged. Uses more credits (premium proxy). Defaults to true;
+    # set to false if your plan doesn't include premium/geo-targeted proxies.
+    use_my_proxy = true
 
 3. Tick "Look up live Ninja Van status" in the Delivered Report tab.
+
+ACCURACY NOTES FROM REAL-WORLD TESTING:
+- Ninja Van's status only appears after an async call finishes inside the
+  rendered page. If the proxy snapshots too early, the page can still show
+  "Tracking ID is invalid" even for a genuinely valid number. Each lookup
+  is retried once with a longer wait before being reported as invalid/failed.
+- Routing through a non-Malaysian IP renders the page in a different locale/
+  timezone (observed: exactly UTC instead of MYT, i.e. times off by 8 hours)
+  and appears to get flagged/degraded more often — `use_my_proxy` addresses
+  both.
+- Lookups run concurrently (a handful at a time) rather than one-by-one with
+  an artificial delay between each, since the delay was only ever needed to
+  be polite to ninjavan.co directly — that's now the proxy's problem, not
+  this app's.
 
 STILL BEST-EFFORT:
 Ninja Van can change their page layout or block automated/proxy traffic at
@@ -57,7 +77,7 @@ as "Lookup Failed - Check Manually" (or a clearer message if the proxy
 itself isn't configured).
 """
 
-import time
+import concurrent.futures
 
 import requests
 
@@ -125,25 +145,35 @@ def _get_proxy_config(secrets) -> dict:
         return {}
     try:
         cfg = secrets["scraping_proxy"]
-        return {"provider": cfg.get("provider", "").strip().lower(), "api_key": cfg.get("api_key", "").strip()}
+        use_my_proxy = cfg.get("use_my_proxy", True)
+        return {
+            "provider": cfg.get("provider", "").strip().lower(),
+            "api_key": cfg.get("api_key", "").strip(),
+            "use_my_proxy": bool(use_my_proxy),
+        }
     except (KeyError, TypeError):
         return {}
 
 
-def _fetch_rendered_text(url: str, provider: str, api_key: str, timeout: int = 30) -> str:
+def _fetch_rendered_text(
+    url: str, provider: str, api_key: str, wait_ms: int, use_my_proxy: bool, timeout: int = 30
+) -> str:
     """Ask the configured rendering proxy to load `url` in a real browser and
     return its visible text (tags stripped, one chunk of text per line)."""
     if provider == "scrapingbee":
-        resp = requests.get(
-            "https://app.scrapingbee.com/api/v1/",
-            params={"api_key": api_key, "url": url, "render_js": "true", "wait": "3000"},
-            timeout=timeout,
-        )
+        params = {"api_key": api_key, "url": url, "render_js": "true", "wait": str(wait_ms)}
+        if use_my_proxy:
+            # Routes through a Malaysian IP so the page renders MYT (not the
+            # proxy default, observed to be UTC) and reads as legitimate
+            # local traffic. Costs more credits (premium proxy).
+            params["country_code"] = "my"
+            params["premium_proxy"] = "true"
+        resp = requests.get("https://app.scrapingbee.com/api/v1/", params=params, timeout=timeout)
     elif provider == "browserless":
         resp = requests.post(
             "https://production-sfo.browserless.io/content",
             params={"token": api_key},
-            json={"url": url, "waitForTimeout": 3000},
+            json={"url": url, "waitForTimeout": wait_ms},
             timeout=timeout,
         )
     else:
@@ -194,7 +224,13 @@ def _parse_status_block(rendered_text: str, tracking_number: str) -> dict:
     }
 
 
-def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 30) -> dict:
+# Results that mean "the render probably happened before Ninja Van's async
+# status call finished" — worth one retry with a longer wait before being
+# reported as a genuine failure/invalid ID.
+_RETRYABLE_STATUSES = {INVALID_TRACKING_ID, LOOKUP_FAILED}
+
+
+def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 35) -> dict:
     if not tracking_number or (isinstance(tracking_number, float)):
         return {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": "empty tracking number"}
 
@@ -207,36 +243,59 @@ def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 30)
         return {"status": PROXY_NOT_CONFIGURED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": "scraping_proxy not configured"}
 
     url = TRACKING_URL.format(tn=tracking_number)
-    try:
-        rendered_text = _fetch_rendered_text(url, cfg["provider"], cfg["api_key"], timeout=timeout)
-        return _parse_status_block(rendered_text, tracking_number)
-    except requests.exceptions.RequestException as e:
-        return {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": str(e)}
-    except Exception as e:  # noqa: BLE001
-        return {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": str(e)}
+
+    # Two attempts: a normal wait, then — only if that looked like a race
+    # (invalid/not-found) rather than a real error — a longer one. Most
+    # tracking numbers resolve on the first try; this just protects against
+    # the page being snapshotted before its status API call finishes.
+    last_result = None
+    for wait_ms in (6000, 12000):
+        try:
+            rendered_text = _fetch_rendered_text(
+                url, cfg["provider"], cfg["api_key"], wait_ms=wait_ms, use_my_proxy=cfg.get("use_my_proxy", True), timeout=timeout
+            )
+            last_result = _parse_status_block(rendered_text, tracking_number)
+        except requests.exceptions.RequestException as e:
+            last_result = {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            last_result = {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": str(e)}
+
+        if last_result["status"] not in _RETRYABLE_STATUSES:
+            return last_result
+
+    return last_result
 
 
 def enrich_delivered_report(
-    df, tracking_col: str = "Tracking Number", delay_seconds: float = 0.5, progress_callback=None, secrets=None
+    df,
+    tracking_col: str = "Tracking Number",
+    progress_callback=None,
+    secrets=None,
+    max_workers: int = 5,
 ):
+    """Looks up every tracking number's live status concurrently (a handful
+    at a time) rather than one-by-one — there's no need to be polite to
+    ninjavan.co directly any more since the proxy service is what actually
+    talks to them, so serial pacing here only made this slower for nothing.
+    """
     total = len(df)
-    statuses = []
-    times = []
-    buckets = []
+    tracking_numbers = df[tracking_col].tolist()
+    results = [None] * total
+    completed = 0
 
-    for i, tn in enumerate(df[tracking_col].tolist()):
-        result = fetch_tracking_status(tn, secrets=secrets)
-        statuses.append(result["status"])
-        times.append(result["last_event_time"])
-        buckets.append(result["bucket"])
-
-        if progress_callback:
-            progress_callback(i + 1, total)
-
-        time.sleep(delay_seconds)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        future_to_idx = {
+            pool.submit(fetch_tracking_status, tn, secrets): i for i, tn in enumerate(tracking_numbers)
+        }
+        for future in concurrent.futures.as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            results[idx] = future.result()
+            completed += 1
+            if progress_callback:
+                progress_callback(completed, total)
 
     df = df.copy()
-    df["Latest Shipment Status"] = statuses
-    df["Latest Update Date & Time"] = times
-    df["Delivery Update in MP"] = buckets
+    df["Latest Shipment Status"] = [r["status"] for r in results]
+    df["Latest Update Date & Time"] = [r["last_event_time"] for r in results]
+    df["Delivery Update in MP"] = [r["bucket"] for r in results]
     return df
