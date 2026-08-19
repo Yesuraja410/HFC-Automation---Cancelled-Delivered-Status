@@ -47,26 +47,53 @@ two different source files with different headers entirely.
 **Delivered Report**
 - Order Status = Delivered only
 - Columns: Order ID, Sold Amount, Date, Status, Channel, Courier, Tracking Number, Tracking Link, Last Day Delivery, Delivery Update in MP, Latest Update Date & Time, Latest Shipment Status
-- Tracking Link: `https://www.ninjavan.co/en-my/international/tracking?id=<TrackingNumber>`
+- Tracking Link: `https://www.ninjavan.co/en-my/tracking?id=<TrackingNumber>`
 - Last Day Delivery = Delivery Date + 7 days, time-of-day unchanged
+- Order Status: Delivered **and** Shipped are included by default (many
+  marketplace exports never flip a row to "Delivered" internally even after
+  Ninja Van has actually delivered it — Shipped orders are kept so their
+  real status can come from the live tracking lookup). Both the statuses
+  and the channels to include are pickable in the UI per run.
 
 ## ⚠️ About live Ninja Van tracking lookup
 
-Ninja Van does not publish a public tracking API. The optional "live lookup"
-checkbox has the app request Ninja Van's public tracking **page** and parse
-whatever tracking data is embedded in it. This is a best-effort scrape, not
-an official integration:
+Ninja Van does not publish a public tracking API, and their tracking page
+only fills in the actual status client-side via JavaScript after it loads —
+a plain HTTP request never sees it. To get real data, the app asks a
+JS-rendering proxy service to load the page in a real browser on its end
+and hand back the rendered text, which `modules/tracking.py` then parses.
 
-- It can break any time Ninja Van changes their page.
-- Cloud IPs (including Streamlit Community Cloud) may get rate-limited or
-  blocked.
-- Rows it can't read are marked `Lookup Failed - Check Manually` instead of
-  crashing the run.
+**Setup (required for live lookup to work at all):**
+
+1. Sign up for [ScrapingBee](https://www.scrapingbee.com) or
+   [Browserless](https://www.browserless.io) and get an API key (both have
+   a free tier for light/testing usage).
+2. Add it to `.streamlit/secrets.toml` (do not commit this file):
+
+   ```toml
+   [scraping_proxy]
+   provider = "scrapingbee"   # or "browserless"
+   api_key = "your-api-key-here"
+   ```
+3. Tick "Look up live Ninja Van status" in the Delivered Report tab — it's
+   disabled until a key is configured.
+
+**Hosting note:** this works on Streamlit Community Cloud (and anywhere
+else Python runs) because it's just a plain HTTPS call to the proxy — no
+browser binary needs to be installed locally. That's different from running
+Playwright/Selenium directly, which needs Chromium installed on the host
+and does **not** work on Community Cloud's free tier.
+
+**Still best-effort:** Ninja Van can change their page layout or block
+proxy/datacenter traffic at any time, and the proxy service has its own
+cost and rate limits. Rows that can't be read are marked
+`Lookup Failed - Check Manually` (or a clearer message if the proxy key
+itself isn't configured) instead of crashing the run.
 
 If you have a Ninja Van corporate/API account, ask your account manager for
 their official Order/Tracking API and swap the implementation in
-`modules/tracking.py`. Paid aggregators (Track123, AfterShip, Tracktry) also
-support Ninja Van and are more reliable than scraping.
+`modules/tracking.py` — that's more reliable than any scraping approach.
+Paid aggregators (Track123, AfterShip, Tracktry) also support Ninja Van.
 
 If reliability matters more than automation here, leave "live lookup" off —
 the report still generates instantly with blank status columns for manual
