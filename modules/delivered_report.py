@@ -27,18 +27,29 @@ def ninja_van_tracking_link(tracking_number: str) -> str:
     tn = str(tracking_number).strip()
     if not tn:
         return ""
-    return f"https://www.ninjavan.co/en-my/international/tracking?id={tn}"
+    # Domestic (Malaysia) tracking link — matches https://www.ninjavan.co/en-my/tracking
+    return f"https://www.ninjavan.co/en-my/tracking?id={tn}"
 
 
-def build_delivered_report(df: pd.DataFrame, colmap: dict) -> pd.DataFrame:
+def build_delivered_report(df: pd.DataFrame, colmap: dict, channels: list = None) -> pd.DataFrame:
     """
     df: raw HFC report
     colmap: dict field_key -> actual column name in df
+    channels: optional list of Channel values to keep (case-insensitive, trimmed).
+              If None or empty, all channels are kept. Pass e.g. ["Lazada-2", "Lazada-4"]
+              to restrict the report to just those channels and skip everything else
+              (e.g. Shopee-2).
     """
     order_status_col = colmap["order_status"]
 
     work = df.copy()
     mask = work[order_status_col].astype(str).str.strip().str.lower().eq("delivered")
+
+    if channels:
+        wanted = {str(c).strip().lower() for c in channels}
+        channel_col = colmap["channel"]
+        mask &= work[channel_col].astype(str).str.strip().str.lower().isin(wanted)
+
     filtered = work.loc[mask].copy()
 
     out = pd.DataFrame()
