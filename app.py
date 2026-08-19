@@ -305,16 +305,25 @@ with tab_delivered:
                 "the live tracking lookup below.",
             )
 
+            proxy_configured = bool(st.secrets.get("scraping_proxy", {}).get("api_key"))
             do_live_tracking = st.checkbox(
                 "Look up live Ninja Van status for delivered orders (best-effort, slower)",
                 value=False,
                 key="delivered_live_tracking",
+                disabled=not proxy_configured,
                 help=(
-                    "This scrapes Ninja Van's public tracking page — it is not an official API "
-                    "and can fail or be blocked. See modules/tracking.py for details. Leave off "
-                    "to generate the report instantly and fill delivery status manually."
+                    "Renders Ninja Van's tracking page through a JS-rendering proxy (ScrapingBee/"
+                    "Browserless) — it is not an official API and can fail or be blocked. See "
+                    "modules/tracking.py for setup. Leave off to generate the report instantly and "
+                    "fill delivery status manually."
                 ),
             )
+            if not proxy_configured:
+                st.caption(
+                    "⚠️ Live lookup needs a `[scraping_proxy]` API key in `.streamlit/secrets.toml` "
+                    "(ScrapingBee or Browserless — see the setup notes at the top of modules/tracking.py). "
+                    "Not configured yet, so this is disabled."
+                )
 
             if st.button("🚀 Generate Delivered Report", type="primary", key="delivered_run"):
                 delivered_df = delivered_report.build_delivered_report(
@@ -330,7 +339,9 @@ with tab_delivered:
                         progress.progress(i / total, text=f"Looking up live tracking status... ({i}/{total})")
 
                     with st.spinner("Querying Ninja Van tracking pages — this can take a while for large files."):
-                        delivered_df = tracking.enrich_delivered_report(delivered_df, progress_callback=_cb)
+                        delivered_df = tracking.enrich_delivered_report(
+                            delivered_df, progress_callback=_cb, secrets=st.secrets
+                        )
                     progress.empty()
                     st.caption(
                         "Live lookup complete. Rows showing 'Lookup Failed - Check Manually' could not "
