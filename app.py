@@ -270,6 +270,22 @@ with tab_delivered:
             st.warning(f"Still need to map: {', '.join(missing_d)}")
         else:
             st.subheader("3. Options")
+
+            channel_col = colmap_d["channel"]
+            available_channels = sorted(df_delivered_raw[channel_col].dropna().astype(str).str.strip().unique().tolist())
+            # Default to Lazada-2 / Lazada-4 if present, otherwise select everything so nothing
+            # is silently dropped for files that use different channel names.
+            preferred_defaults = [c for c in available_channels if c.strip().lower() in ("lazada-2", "lazada-4")]
+            default_channels = preferred_defaults if preferred_defaults else available_channels
+            selected_channels = st.multiselect(
+                "Channels to include",
+                options=available_channels,
+                default=default_channels,
+                key="delivered_channels",
+                help="Only orders from the selected channels are included in the report — "
+                "e.g. pick Lazada-2 and Lazada-4 and leave Shopee-2 unticked to skip it.",
+            )
+
             do_live_tracking = st.checkbox(
                 "Look up live Ninja Van status for delivered orders (best-effort, slower)",
                 value=False,
@@ -282,7 +298,9 @@ with tab_delivered:
             )
 
             if st.button("🚀 Generate Delivered Report", type="primary", key="delivered_run"):
-                delivered_df = delivered_report.build_delivered_report(df_delivered_raw, colmap_d)
+                delivered_df = delivered_report.build_delivered_report(
+                    df_delivered_raw, colmap_d, channels=selected_channels
+                )
                 st.subheader("Results")
                 st.write(f"{len(delivered_df):,} delivered orders found.")
 
