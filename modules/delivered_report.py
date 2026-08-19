@@ -2,7 +2,10 @@
 delivered_report.py
 --------------------
 Builds the Delivered Report:
-  - Order Status = Delivered
+  - Order Status in the selected set (defaults to Delivered + Shipped — many
+    marketplace exports never flip a row to "Delivered" internally even after
+    Ninja Van has actually delivered it, so Shipped orders are included by
+    default and their real status comes from the live tracking lookup)
   - Keeps only the required columns
   - Adds Tracking Link, Last Day Delivery (+7 days, time preserved)
   - Adds placeholders for the live-tracking columns (filled in by tracking.py)
@@ -31,7 +34,12 @@ def ninja_van_tracking_link(tracking_number: str) -> str:
     return f"https://www.ninjavan.co/en-my/tracking?id={tn}"
 
 
-def build_delivered_report(df: pd.DataFrame, colmap: dict, channels: list = None) -> pd.DataFrame:
+DEFAULT_ORDER_STATUSES = ["delivered", "shipped"]
+
+
+def build_delivered_report(
+    df: pd.DataFrame, colmap: dict, channels: list = None, order_statuses: list = None
+) -> pd.DataFrame:
     """
     df: raw HFC report
     colmap: dict field_key -> actual column name in df
@@ -39,11 +47,17 @@ def build_delivered_report(df: pd.DataFrame, colmap: dict, channels: list = None
               If None or empty, all channels are kept. Pass e.g. ["Lazada-2", "Lazada-4"]
               to restrict the report to just those channels and skip everything else
               (e.g. Shopee-2).
+    order_statuses: optional list of Order Status values to keep (case-insensitive,
+              trimmed). Defaults to DEFAULT_ORDER_STATUSES (Delivered + Shipped) so
+              orders the courier has actually delivered, but that the source system
+              still shows as "Shipped", aren't silently dropped. Pass an explicit
+              list (e.g. ["Delivered"]) to restrict further.
     """
     order_status_col = colmap["order_status"]
+    wanted_statuses = {str(s).strip().lower() for s in (order_statuses or DEFAULT_ORDER_STATUSES)}
 
     work = df.copy()
-    mask = work[order_status_col].astype(str).str.strip().str.lower().eq("delivered")
+    mask = work[order_status_col].astype(str).str.strip().str.lower().isin(wanted_statuses)
 
     if channels:
         wanted = {str(c).strip().lower() for c in channels}
