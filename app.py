@@ -286,6 +286,25 @@ with tab_delivered:
                 "e.g. pick Lazada-2 and Lazada-4 and leave Shopee-2 unticked to skip it.",
             )
 
+            order_status_col = colmap_d["order_status"]
+            available_statuses = sorted(
+                df_delivered_raw[order_status_col].dropna().astype(str).str.strip().unique().tolist()
+            )
+            preferred_status_defaults = [
+                s for s in available_statuses if s.strip().lower() in delivered_report.DEFAULT_ORDER_STATUSES
+            ]
+            default_statuses = preferred_status_defaults if preferred_status_defaults else available_statuses
+            selected_statuses = st.multiselect(
+                "Order statuses to include",
+                options=available_statuses,
+                default=default_statuses,
+                key="delivered_statuses",
+                help="Delivered + Shipped are selected by default — many marketplace exports "
+                "never flip a row to \"Delivered\" internally even after Ninja Van has actually "
+                "delivered it, so Shipped orders are included and their real status comes from "
+                "the live tracking lookup below.",
+            )
+
             do_live_tracking = st.checkbox(
                 "Look up live Ninja Van status for delivered orders (best-effort, slower)",
                 value=False,
@@ -299,7 +318,7 @@ with tab_delivered:
 
             if st.button("🚀 Generate Delivered Report", type="primary", key="delivered_run"):
                 delivered_df = delivered_report.build_delivered_report(
-                    df_delivered_raw, colmap_d, channels=selected_channels
+                    df_delivered_raw, colmap_d, channels=selected_channels, order_statuses=selected_statuses
                 )
                 st.subheader("Results")
                 st.write(f"{len(delivered_df):,} delivered orders found.")
