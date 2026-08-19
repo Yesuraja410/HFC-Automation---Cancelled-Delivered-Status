@@ -58,12 +58,20 @@ SETUP:
 ACCURACY NOTES FROM REAL-WORLD TESTING:
 - Ninja Van's status only appears after an async call finishes inside the
   rendered page. If the proxy snapshots too early, the page can still show
-  "Tracking ID is invalid" even for a genuinely valid number. Each lookup
-  is retried once with a longer wait before being reported as invalid/failed.
-- Routing through a non-Malaysian IP renders the page in a different locale/
-  timezone (observed: exactly UTC instead of MYT, i.e. times off by 8 hours)
-  and appears to get flagged/degraded more often — `use_my_proxy` addresses
-  both.
+  "Tracking ID is invalid" even for a genuinely valid number. Each lookup is
+  retried up to three times with an increasing wait before being reported
+  as invalid/failed — verified against real tracking numbers that came back
+  this way even after one retry, then confirmed valid moments later in an
+  actual browser.
+- The proxy's headless browser renders times in UTC regardless of which
+  country's exit IP the request is routed through (`country_code`/
+  `use_my_proxy` changes the network egress location, not the rendering
+  browser's system clock) — verified as a consistent, exact 8-hour offset
+  from real Malaysia time. Rather than fight the proxy for this, the parser
+  re-parses the rendered time as UTC and converts it to MYT itself.
+- `use_my_proxy` still helps with the page being treated as legitimate
+  traffic rather than flagged/degraded, which is a separate issue from the
+  timezone one above.
 - Lookups run concurrently (a handful at a time) rather than one-by-one with
   an artificial delay between each, since the delay was only ever needed to
   be polite to ninjavan.co directly — that's now the proxy's problem, not
@@ -78,6 +86,8 @@ itself isn't configured).
 """
 
 import concurrent.futures
+import datetime
+import re
 
 import requests
 
@@ -193,6 +203,66 @@ def _fetch_rendered_text(
     return text
 
 
+def _convert_utc_when_to_myt(when: str, now_utc: datetime.datetime = None) -> str:
+    """Ninja Van's page renders relative times ("Today", "Yesterday") and
+    absolute ones ("18 Aug") based on the *rendering browser's* clock, which
+    on the proxy side runs in UTC regardless of which country's IP the
+    request was routed through — routing via country_code=my changes the
+    exit IP, not the headless browser's system timezone, so it does not fix
+    this. Observed consistently: proxy-reported times are exactly 8 hours
+    behind the real Malaysia time (MYT = UTC+8) shown when checking the same
+    tracking number in an actual browser. This re-parses the string as UTC,
+    shifts it to MYT, and re-renders "Today"/"Yesterday" relative to the
+    real current Malaysia date, so a UTC day boundary crossing doesn't leave
+    a stale label."""
+    now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    myt = datetime.timezone(datetime.timedelta(hours=8))
+    now_myt = now_utc.astimezone(myt)
+
+    parts = [p.strip() for p in when.split(",")]
+    if len(parts) < 2:
+        return when  # unexpected shape — leave as-is rather than guess
+
+    day_word, time_part = parts[0], parts[1]
+    location_suffix = ", " + ", ".join(parts[2:]) if len(parts) > 2 else ""
+
+    time_match = re.match(r"(\d{1,2}):(\d{2})\s*(am|pm)", time_part.strip(), re.IGNORECASE)
+    if not time_match:
+        return when
+
+    hour, minute, ampm = int(time_match.group(1)), int(time_match.group(2)), time_match.group(3).lower()
+    hour24 = (hour % 12) + (12 if ampm == "pm" else 0)
+
+    dw = day_word.strip().lower()
+    if dw == "today":
+        utc_date = now_utc.date()
+    elif dw == "yesterday":
+        utc_date = now_utc.date() - datetime.timedelta(days=1)
+    else:
+        try:
+            parsed = datetime.datetime.strptime(f"{day_word.strip()} {now_utc.year}", "%d %b %Y")
+            utc_date = parsed.date()
+            if (now_utc.date() - utc_date).days < -2:  # e.g. "31 Dec" parsed just after New Year
+                utc_date = utc_date.replace(year=utc_date.year - 1)
+        except ValueError:
+            return when  # unrecognised date format — leave as-is
+
+    utc_dt = datetime.datetime(utc_date.year, utc_date.month, utc_date.day, hour24, minute, tzinfo=datetime.timezone.utc)
+    myt_dt = utc_dt.astimezone(myt)
+
+    if myt_dt.date() == now_myt.date():
+        day_label = "Today"
+    elif myt_dt.date() == now_myt.date() - datetime.timedelta(days=1):
+        day_label = "Yesterday"
+    else:
+        day_label = f"{myt_dt.day} {myt_dt.strftime('%b')}"
+
+    display_hour = ((myt_dt.hour - 1) % 12) + 1
+    time_label = f"{display_hour}:{myt_dt.minute:02d} {'am' if myt_dt.hour < 12 else 'pm'}"
+
+    return f"{day_label}, {time_label}{location_suffix}"
+
+
 def _parse_status_block(rendered_text: str, tracking_number: str) -> dict:
     """Find the tracking number in the rendered text and read the status
     headline / latest event / timestamp from the three lines around it."""
@@ -216,6 +286,11 @@ def _parse_status_block(rendered_text: str, tracking_number: str) -> dict:
     event = lines[idx + 1] if idx + 1 < len(lines) else ""
     when = lines[idx + 2] if idx + 2 < len(lines) else ""
 
+    try:
+        when = _convert_utc_when_to_myt(when)
+    except Exception:  # noqa: BLE001 — never let a display-formatting bug fail the whole lookup
+        pass
+
     return {
         "status": f"{headline} - {event}".strip(" -"),
         "last_event_time": when,
@@ -225,12 +300,16 @@ def _parse_status_block(rendered_text: str, tracking_number: str) -> dict:
 
 
 # Results that mean "the render probably happened before Ninja Van's async
-# status call finished" — worth one retry with a longer wait before being
-# reported as a genuine failure/invalid ID.
+# status call finished, or the proxy hit a transient anti-bot/rate-limit
+# response" — worth retrying with a longer wait before being reported as a
+# genuine failure/invalid ID. Verified against two tracking numbers that
+# came back this way even after one retry, then confirmed valid moments
+# later in a real browser — this is proxy flakiness, not bad data.
 _RETRYABLE_STATUSES = {INVALID_TRACKING_ID, LOOKUP_FAILED}
+_RETRY_WAITS_MS = (6000, 11000, 18000)
 
 
-def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 35) -> dict:
+def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 40) -> dict:
     if not tracking_number or (isinstance(tracking_number, float)):
         return {"status": LOOKUP_FAILED, "last_event_time": "", "bucket": "Unknown - Check Manually", "error": "empty tracking number"}
 
@@ -244,12 +323,12 @@ def fetch_tracking_status(tracking_number: str, secrets=None, timeout: int = 35)
 
     url = TRACKING_URL.format(tn=tracking_number)
 
-    # Two attempts: a normal wait, then — only if that looked like a race
-    # (invalid/not-found) rather than a real error — a longer one. Most
-    # tracking numbers resolve on the first try; this just protects against
-    # the page being snapshotted before its status API call finishes.
+    # Up to three attempts with increasing wait — only continues past the
+    # first if the result looked like a race/transient block (invalid/not
+    # found) rather than a real error. Most tracking numbers resolve on the
+    # first try; this protects against the handful that don't.
     last_result = None
-    for wait_ms in (6000, 12000):
+    for wait_ms in _RETRY_WAITS_MS:
         try:
             rendered_text = _fetch_rendered_text(
                 url, cfg["provider"], cfg["api_key"], wait_ms=wait_ms, use_my_proxy=cfg.get("use_my_proxy", True), timeout=timeout
